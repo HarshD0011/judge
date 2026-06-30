@@ -6,7 +6,7 @@
     "publisher": "harshdhiman",
     "repository": {
         "type": "git",
-        "url": "https://github.com/harshdhiman/judge"
+        "url": "https://github.com/HarshD0011/judge"
     },
     "engines": {
         "vscode": "^1.93.0"
