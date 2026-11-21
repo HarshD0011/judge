@@ -1,15 +1,10 @@
-.vscode/**
-.vscode-test/**
-src/**
-node_modules/**
-.git/**
-.gitignore
-.yarnrc
-vsc-extension-quickstart.md
-CHANGELOG.md
-package-lock.json
-**/tsconfig.json
-**/eslint.config.mjs
-**/*.map
-**/*.ts
-**/.vscode-test.*
+# Runtime assets only. scripts/package.cjs adds the matching native collector.
+**
+!out/*.js
+!media/main.js
+!media/style.css
+!icon.png
+!sample_image.png
+!README.md
+!CHANGELOG.md
+!LICENSE

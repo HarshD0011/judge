@@ -2,12 +2,24 @@
     "name": "cp-judge",
     "displayName": "CP Code Judge",
     "description": "A competitive programming judge that runs your code against test cases and shows verdicts (AC, WA, TLE, RE, CE, MLE) with diff views and execution stats.",
-    "version": "1.2.0",
+    "version": "2.0.0",
     "publisher": "harshdhiman",
     "repository": {
         "type": "git",
         "url": "https://github.com/HarshD0011/judge"
     },
+    "homepage": "https://github.com/HarshD0011/judge#readme",
+    "bugs": {
+        "url": "https://github.com/HarshD0011/judge/issues"
+    },
+    "keywords": [
+        "competitive programming",
+        "judge",
+        "test cases",
+        "c++",
+        "rust",
+        "go"
+    ],
     "engines": {
         "vscode": "^1.93.0"
     },
@@ -18,6 +30,9 @@
     "icon": "icon.png",
     "activationEvents": [],
     "main": "./out/extension.js",
+    "extensionKind": [
+        "workspace"
+    ],
     "capabilities": {
         "untrustedWorkspaces": {
             "supported": "limited",
@@ -43,14 +58,14 @@
                     "default": 3000,
                     "minimum": 500,
                     "maximum": 30000,
-                    "markdownDescription": "Default per-test time limit (in milliseconds). Individual runs may override this from the panel."
+                    "markdownDescription": "Default per-test CPU time limit (in milliseconds) when native accounting is available, with a separate elapsed-time watchdog. Other builds use an explicitly labelled wall-time fallback. Compilation is always excluded. Individual runs may override this from the panel."
                 },
                 "cpJudge.defaultMemoryLimitMb": {
                     "type": "integer",
                     "default": 256,
                     "minimum": 16,
                     "maximum": 4096,
-                    "markdownDescription": "Default per-test memory limit (in MB). A test that exceeds this is reported as **MLE**. Memory is monitored on all platforms: Linux uses `/proc/<pid>/status` (kernel peak RSS), macOS uses `ps -o rss=`, and Windows uses `tasklist` (Working Set)."
+                    "markdownDescription": "Default per-test memory limit (in MB). A test that exceeds this is reported as **MLE**. macOS/Linux also collect peak RSS at process exit when the bundled native collector or system time utility is available, including for very short runs. Live monitoring uses `/proc` on Linux, `ps` on macOS, and `tasklist` on Windows."
                 },
                 "cpJudge.resourceLimits": {
                     "type": "boolean",
@@ -104,21 +119,30 @@
     },
     "scripts": {
         "vscode:prepublish": "npm run compile",
-        "compile": "tsc -p ./",
+        "clean": "node -e \"require('node:fs').rmSync('out', { recursive: true, force: true })\"",
+        "compile": "npm run clean && tsc -p ./ && node scripts/build-native.cjs",
         "watch": "tsc -watch -p ./",
         "pretest": "npm run compile && npm run lint",
-        "lint": "eslint src",
-        "test": "vscode-test"
+        "lint": "eslint src media scripts .vscode-test.mjs eslint.config.mjs",
+        "test": "npm run test:unit && npm run test:integration",
+        "test:unit": "mocha --ui tdd \"out/test/**/*.test.js\" --exclude \"out/test/extension.test.js\" --forbid-only",
+        "test:integration": "vscode-test",
+        "check": "npm run compile && npm run lint && npm run test:unit",
+        "package": "node scripts/package.cjs",
+        "publish:openvsx": "ovsx publish --packagePath"
     },
     "devDependencies": {
-        "@types/vscode": "^1.93.0",
         "@types/mocha": "^10.0.10",
         "@types/node": "24.x",
-        "typescript-eslint": "^8.61.1",
-        "eslint": "^10.5.0",
-        "typescript": "^6.0.3",
+        "@types/vscode": "1.93.0",
         "@vscode/test-cli": "^0.0.15",
-        "@vscode/test-electron": "^3.0.0"
+        "@vscode/test-electron": "3.1.0",
+        "@vscode/vsce": "4.1.0",
+        "eslint": "^10.5.0",
+        "mocha": "11.7.6",
+        "ovsx": "1.4.0",
+        "typescript": "^6.0.3",
+        "typescript-eslint": "^8.61.1"
     },
     "overrides": {
         "diff": "^8.0.4",

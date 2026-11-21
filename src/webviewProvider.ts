@@ -1,13 +1,14 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
-import { CodeRunner, TestResult } from './runner';
+import { CodeRunner, RunCancelledError, TestResult } from './runner';
 import {
   TestCaseManager,
   StoredTestCase,
   sanitizeId,
   sanitizeTestCases,
   MAX_FIELD_LENGTH,
+  MAX_TEST_CASES,
 } from './testCaseManager';
 import { detectLanguage, detectLanguageFromId, LanguageConfig } from './languages';
 
@@ -25,27 +26,21 @@ const DEFAULT_MEMORY_LIMIT_MB = 256;
 /*  Messages from the webview → extension host                         */
 /* ------------------------------------------------------------------ */
 
-interface RunAllMessage {
-  type: 'runAll';
-  testCases: StoredTestCase[];
-  timeLimit?: number;
-  memoryLimit?: number;
-}
-
-interface RunOneMessage {
-  type: 'runOne';
-  testCase: StoredTestCase;
+interface RunMessage {
+  type: 'runAll' | 'runOne';
+  id?: string;
   timeLimit?: number;
   memoryLimit?: number;
 }
 
 type WebviewMessage =
   | { type: 'ready' }
-  | RunAllMessage
-  | RunOneMessage
-  | { type: 'addTestCase'; testCase: StoredTestCase }
-  | { type: 'deleteTestCase'; id: string }
-  | { type: 'updateTestCase'; id: string; field: string; value: string };
+  | ({ contextId: number } & (
+      RunMessage
+      | { type: 'addTestCase'; testCase: StoredTestCase }
+      | { type: 'deleteTestCase'; id: string }
+      | { type: 'updateTestCase'; id: string; field: string; value: string }
+    ));
 
 /* ------------------------------------------------------------------ */
 /*  JudgeViewProvider — Sidebar WebviewView                            */
@@ -58,21 +53,23 @@ export class JudgeViewProvider implements vscode.WebviewViewProvider {
   private readonly _extensionUri: vscode.Uri;
   private readonly _runner: CodeRunner;
   private readonly _disposables: vscode.Disposable[] = [];
-  /** Track the last file path to skip redundant fileChanged messages */
+  /** Track file and language so a mode change refreshes the same file. */
   private _lastFilePath: string | null = null;
+  private _lastLangId: string | null = null;
   /** Debounce timer for editor change events */
   private _editorChangeTimer: ReturnType<typeof setTimeout> | undefined;
-  /** Pending disk-write tasks, drained serially by _drainIoQueue */
-  private readonly _ioQueue: Array<() => Promise<unknown>> = [];
-  /** True while _drainIoQueue is actively running */
-  private _ioRunning = false;
+  /** Pending in-memory test-case updates, applied in order. */
+  private readonly _sessionQueue: Array<() => Promise<unknown>> = [];
+  /** True while session updates are being applied. */
+  private _sessionRunning = false;
+  private _sessionDrain: Promise<void> | undefined;
   /** Set when a "Run All" was requested before the webview finished loading */
   private _runWhenReady = false;
-  /** True after dispose(); prevents queued IO tasks from running after teardown */
+  private _ready = false;
+  private _contextId = 0;
+  private _running = false;
+  /** True after view disposal. */
   private _disposed = false;
-  /** Per-test-case debounce state: timer handle + flush function to enqueue the
-   *  write immediately (used when switching files so edits are not silently lost) */
-  private readonly _updateTimers: Map<string, { timer: ReturnType<typeof setTimeout>; flush: () => void }> = new Map();
 
   constructor(extensionUri: vscode.Uri) {
     this._extensionUri = extensionUri;
@@ -88,6 +85,7 @@ export class JudgeViewProvider implements vscode.WebviewViewProvider {
   ) {
     this._disposed = false;
     this._view = webviewView;
+    this._ready = false;
 
     webviewView.webview.options = {
       enableScripts: true,
@@ -110,29 +108,55 @@ export class JudgeViewProvider implements vscode.WebviewViewProvider {
       this._disposables
     );
 
+    // VS Code emits this event when a document's language mode changes, even
+    // when the active editor and filename remain the same. Debounce until
+    // activeTextEditor has been updated to the new document.
+    vscode.workspace.onDidOpenTextDocument(
+      (document) => {
+        if (document.uri.scheme === 'file' &&
+          document.uri.fsPath === vscode.window.activeTextEditor?.document.uri.fsPath) {
+          this._onEditorChangedDebounced();
+        }
+      },
+      null,
+      this._disposables
+    );
+
     // Clean up on dispose (pushed into _disposables so it's unregistered when
     // the extension deactivates before the webview is destroyed)
-    this._disposables.push(webviewView.onDidDispose(() => this.dispose()));
+    this._disposables.push(webviewView.onDidDispose(() => this._disposeView()));
+    this._disposables.push(webviewView.onDidChangeVisibility(() => {
+      if (!webviewView.visible) {
+        this._ready = false;
+        this._contextId++;
+        this._running = false;
+        this._runner.cancel();
+      }
+    }));
+    vscode.workspace.onDidGrantWorkspaceTrust(() => {
+      this._view?.webview.postMessage({ type: 'workspaceTrusted' });
+    }, null, this._disposables);
   }
 
-  /** Expose the webview for external commands (e.g. runAllTests keybinding) */
-  public get view(): vscode.WebviewView | undefined {
-    return this._view;
+  public async dispose(): Promise<void> {
+    this._disposeView();
+    await Promise.all([this._runner.dispose(), this._sessionDrain]);
+    TestCaseManager.clear();
   }
 
-  public dispose(): void {
+  private _disposeView(): void {
     if (this._disposed) { return; }
     this._disposed = true;
+    this._ready = false;
+    this._contextId++;
+    this._running = false;
     this._runWhenReady = false;
-    this._ioQueue.length = 0;
     this._view = undefined;
-    this._runner.dispose();
+    this._runner.cancel();
     if (this._editorChangeTimer) {
       clearTimeout(this._editorChangeTimer);
       this._editorChangeTimer = undefined;
     }
-    for (const { timer } of this._updateTimers.values()) { clearTimeout(timer); }
-    this._updateTimers.clear();
     while (this._disposables.length) {
       const d = this._disposables.pop();
       d?.dispose();
@@ -145,11 +169,14 @@ export class JudgeViewProvider implements vscode.WebviewViewProvider {
    * avoiding the fragile fixed-delay timer this previously relied on.
    */
   public requestRunAll(): void {
-    if (this._view) {
-      this._view.webview.postMessage({ type: 'triggerRunAll' });
-    } else {
-      this._runWhenReady = true;
-    }
+    this._runWhenReady = true;
+    this._triggerQueuedRun();
+  }
+
+  private _triggerQueuedRun(): void {
+    if (!this._runWhenReady || !this._ready || !this._view?.visible) { return; }
+    this._runWhenReady = false;
+    this._view.webview.postMessage({ type: 'triggerRunAll' });
   }
 
   /* ---- Active editor info ---- */
@@ -160,16 +187,18 @@ export class JudgeViewProvider implements vscode.WebviewViewProvider {
     langId: string | null;
     langName: string | null;
     lang: LanguageConfig | null;
-    code: string | null;
+    document: vscode.TextDocument | null;
   } {
     const editor = vscode.window.activeTextEditor;
     if (editor?.document.uri.scheme !== 'file') {
-      return { filePath: null, fileName: null, langId: null, langName: null, lang: null, code: null };
+      return { filePath: null, fileName: null, langId: null, langName: null, lang: null, document: null };
     }
 
     const filePath = editor.document.uri.fsPath;
     const fileName = path.basename(filePath);
-    const lang = detectLanguage(filePath) || detectLanguageFromId(editor.document.languageId);
+    // Honour the language selected in the editor. A filename is a fallback
+    // for unrecognised modes, rather than an override of an explicit choice.
+    const lang = detectLanguageFromId(editor.document.languageId) || detectLanguage(filePath);
 
     return {
       filePath,
@@ -177,44 +206,51 @@ export class JudgeViewProvider implements vscode.WebviewViewProvider {
       langId: lang?.id ?? null,
       langName: lang?.name ?? null,
       lang: lang ?? null,
-      code: editor.document.getText(),
+      document: editor.document,
     };
   }
 
   /* ---- Send init payload ---- */
 
-  private async _sendInit() {
-    if (!this._view) { return; }
+  private async _refresh(type: 'init' | 'fileChanged') {
+    const view = this._view;
+    if (!view) { return; }
 
     const info = this._getEditorInfo();
     this._lastFilePath = info.filePath;
+    this._lastLangId = info.langId;
+    const contextId = ++this._contextId;
+    this._ready = false;
+    this._running = false;
+    this._runner.cancel();
 
+    await this._sessionDrain;
     const testCases = info.filePath
       ? await TestCaseManager.load(info.filePath)
       : [];
 
     // The view may have gone away while awaiting disk I/O.
-    if (!this._view) { return; }
+    if (contextId !== this._contextId || this._view !== view) { return; }
 
-    this._view.webview.postMessage({
-      type: 'init',
+    const configuration = vscode.workspace.getConfiguration('cpJudge', info.document?.uri);
+    void view.webview.postMessage({
+      type,
+      contextId,
       filePath: info.filePath,
       fileName: info.fileName,
       langId: info.langId,
       langName: info.langName,
       testCases,
-      timeLimit: clampTimeLimit(
-        vscode.workspace.getConfiguration('cpJudge').get<number>('defaultTimeLimitMs', DEFAULT_TIME_LIMIT_MS)
-      ),
-      memoryLimit: clampMemoryLimitMb(
-        vscode.workspace.getConfiguration('cpJudge').get<number>('defaultMemoryLimitMb', DEFAULT_MEMORY_LIMIT_MB)
-      ),
+      trusted: vscode.workspace.isTrusted,
+      maxTestCases: MAX_TEST_CASES,
+      maxFieldLength: MAX_FIELD_LENGTH,
+      ...(type === 'init' ? {
+        timeLimit: clampTimeLimit(configuration.get('defaultTimeLimitMs', DEFAULT_TIME_LIMIT_MS)),
+        memoryLimit: clampMemoryLimitMb(configuration.get('defaultMemoryLimitMb', DEFAULT_MEMORY_LIMIT_MB)),
+      } : {}),
     });
-
-    if (this._runWhenReady) {
-      this._runWhenReady = false;
-      this._view.webview.postMessage({ type: 'triggerRunAll' });
-    }
+    this._ready = true;
+    this._triggerQueuedRun();
   }
 
   /* ---- Editor changed (debounced) ---- */
@@ -230,258 +266,136 @@ export class JudgeViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async _onEditorChanged() {
-    if (!this._view) { return; }
+    if (!this._view?.visible) { return; }
 
     const info = this._getEditorInfo();
 
-    // Skip if same file — no need to reload test cases or reset state
-    if (info.filePath === this._lastFilePath) { return; }
-    this._lastFilePath = info.filePath;
-
-    // Flush pending debounced writes for the previous file before switching so
-    // edits to the last focused test case are not silently lost.
-    for (const { timer, flush } of this._updateTimers.values()) {
-      clearTimeout(timer);
-      flush();
-    }
-    this._updateTimers.clear();
-
-    // Cancel any in-progress run since we switched files
-    this._runner.cancel();
-
-    const testCases = info.filePath
-      ? await TestCaseManager.load(info.filePath)
-      : [];
-
-    if (!this._view) { return; }
-
-    this._view.webview.postMessage({
-      type: 'fileChanged',
-      filePath: info.filePath,
-      fileName: info.fileName,
-      langId: info.langId,
-      langName: info.langName,
-      testCases,
-    });
+    if (info.filePath === this._lastFilePath && info.langId === this._lastLangId) { return; }
+    await this._refresh('fileChanged');
   }
 
   /* ---- Message handler ---- */
 
   private async _handleMessage(msg: WebviewMessage) {
+    if (!msg || typeof msg !== 'object') { return; }
+    if (msg.type === 'ready') {
+      await this._refresh('init');
+      return;
+    }
+    const filePath = this._lastFilePath;
+    if (!this._ready || msg.contextId !== this._contextId || !filePath) { return; }
     switch (msg.type) {
-      case 'ready':
-        await this._sendInit();
-        break;
-
       case 'runAll':
-        await this._runAllTests(msg);
-        break;
-
       case 'runOne':
-        await this._runOneTest(msg);
+        await this._runTests(msg, filePath);
         break;
 
       case 'addTestCase':
-        this._persistTestCase(msg.testCase);
+        this._addTestCase(filePath, msg.testCase);
         break;
 
       case 'deleteTestCase':
-        this._deleteTestCase(msg.id);
+        this._enqueueUpdate(() => TestCaseManager.remove(filePath, sanitizeId(msg.id)));
         break;
 
       case 'updateTestCase':
-        this._updateTestCase(msg.id, msg.field, msg.value);
+        this._updateTestCase(filePath, msg.id, msg.field, msg.value);
         break;
     }
   }
 
-  /** Queue a disk mutation; tasks run serially, in arrival order. */
-  private _enqueueIo(task: () => Promise<unknown>): void {
-    this._ioQueue.push(task);
-    if (!this._ioRunning) {
-      void this._drainIoQueue();
+  /** Apply session-only edits serially, in arrival order. */
+  private _enqueueUpdate(task: () => Promise<unknown>): void {
+    this._sessionQueue.push(task);
+    if (!this._sessionRunning) {
+      this._sessionDrain = this._drainUpdates();
     }
   }
 
-  private async _drainIoQueue(): Promise<void> {
-    this._ioRunning = true;
-    while (this._ioQueue.length > 0 && !this._disposed) {
-      const task = this._ioQueue.shift()!;
+  private async _drainUpdates(): Promise<void> {
+    this._sessionRunning = true;
+    while (this._sessionQueue.length > 0) {
+      const task = this._sessionQueue.shift()!;
       try { await task(); } catch { /* swallow — next task still runs */ }
     }
-    this._ioRunning = false;
+    this._sessionRunning = false;
   }
 
-  /** Push current user settings into the runner before a run. */
-  private _applyConfig(): void {
-    const cfg = vscode.workspace.getConfiguration('cpJudge');
-    this._runner.setMaxParallelism(cfg.get<number>('maxParallelism', 4));
-    this._runner.setResourceLimits(cfg.get<boolean>('resourceLimits', false));
-  }
+  private async _runTests(msg: RunMessage, filePath: string) {
+    const view = this._view;
+    if (!view || this._running) { return; }
+    const contextId = this._contextId;
+    const current = () => this._contextId === contextId && this._view === view;
+    const post = (message: Record<string, unknown>) => {
+      if (current()) { void view.webview.postMessage({ ...message, contextId }); }
+    };
+    const report = ({ testCase, ...result }: TestResult) => {
+      post({ type: 'testResult', testCaseId: testCase.id, result });
+    };
 
-  /* ---- Run tests ---- */
-
-  private async _runAllTests(msg: RunAllMessage) {
-    if (!this._view) { return; }
-
-    // Never execute code in an untrusted workspace.
-    if (!vscode.workspace.isTrusted) {
-      this._view.webview.postMessage({
-        type: 'error',
-        message: 'Running code is disabled in untrusted workspaces. Trust this workspace to judge solutions.',
-      });
-      this._view.webview.postMessage({ type: 'allDone' });
-      return;
-    }
-
-    const info = this._getEditorInfo();
-    if (!info.code || !info.lang) {
-      this._view.webview.postMessage({
-        type: 'error',
-        message: 'No supported file is open in the editor.',
-      });
-      this._view.webview.postMessage({ type: 'allDone' });
-      return;
-    }
-
-    // Validate & sanitise the inbound payload on the host — never trust the
-    // webview. testCases are clamped/normalised; timeLimit is clamped.
-    const testCases = sanitizeTestCases(msg.testCases);
-    if (testCases.length === 0) {
-      this._view.webview.postMessage({
-        type: 'error',
-        message: 'No test cases to run.',
-      });
-      this._view.webview.postMessage({ type: 'allDone' });
-      return;
-    }
-
-    // Apply user configuration, then set clamped limits for this run.
-    this._applyConfig();
-    this._runner.setTimeLimit(clampTimeLimit(msg.timeLimit));
-    this._runner.setMemoryLimit(clampMemoryLimitMb(msg.memoryLimit) * 1024 * 1024);
-
+    this._running = true;
     try {
-      await this._runner.runAll(
-        info.code,
-        info.lang,
-        testCases,
-        info.filePath || 'solution',
-        (_index: number, result: TestResult) => {
-          this._view?.webview.postMessage({
-            type: 'testResult',
-            testCaseId: result.testCase.id,
-            result: {
-              status: result.status,
-              executionTimeMs: result.executionTimeMs,
-              memoryKb: result.memoryKb,
-              stdout: result.stdout,
-              stderr: result.stderr,
-              exitCode: result.exitCode,
-              compileError: result.compileError,
-            },
-          });
-        }
-      );
-    } catch (err: unknown) {
-      // Use optional chaining — the view may have been disposed while runAll
-      // was awaiting (dispose() cancels the run, setting this._view to undefined).
-      this._view?.webview.postMessage({
-        type: 'error',
-        message: err instanceof Error ? err.message : 'Unknown error during execution.',
-      });
-    }
+      if (!vscode.workspace.isTrusted) {
+        throw new Error('Running code is disabled in Restricted Mode. Trust this workspace to judge solutions.');
+      }
+      await this._sessionDrain;
+      const cases = await TestCaseManager.load(filePath);
+      if (!current()) { return; }
+      const { document, lang, langId, filePath: activeFilePath } = this._getEditorInfo();
+      if (filePath !== activeFilePath || langId !== this._lastLangId) {
+        await this._refresh('fileChanged');
+        return;
+      }
+      if (!document || !lang) { throw new Error('Open a supported source file to run cases.'); }
+      if (document.offsetAt(document.lineAt(document.lineCount - 1).range.end) > 8 * 1024 * 1024) {
+        throw new Error('The source file exceeds the limit of 8,388,608 characters.');
+      }
+      const code = document.getText();
+      const configuration = vscode.workspace.getConfiguration('cpJudge', document.uri);
+      this._runner.setMaxParallelism(configuration.get('maxParallelism', 4));
+      this._runner.setResourceLimits(configuration.get('resourceLimits', false));
+      this._runner.setTimeLimit(clampTimeLimit(msg.timeLimit));
+      this._runner.setMemoryLimit(clampMemoryLimitMb(msg.memoryLimit) * 1024 * 1024);
 
-    this._view?.webview.postMessage({ type: 'allDone' });
+      if (msg.type === 'runOne') {
+        const testCase = cases.find(item => item.id === msg.id);
+        if (!testCase) { throw new Error('The selected test case is unavailable.'); }
+        report(await this._runner.runTest(code, lang, testCase, filePath));
+      } else {
+        if (!cases.length) { throw new Error('Add a test case to get started.'); }
+        await this._runner.runAll(code, lang, cases, filePath, (_index, result) => report(result));
+      }
+    } catch (err: unknown) {
+      if (!(err instanceof RunCancelledError)) {
+        post({ type: 'error', message: err instanceof Error ? err.message : 'Unknown error during execution.' });
+      }
+    } finally {
+      if (current()) {
+        this._running = false;
+        post({ type: 'runDone', id: msg.id });
+      }
+    }
   }
 
-  private async _runOneTest(msg: RunOneMessage) {
-    const id = msg.testCase?.id ?? '';
-    const done = () => this._view?.webview.postMessage({ type: 'runOneDone', id });
+  /* ---- Session-only test cases ---- */
 
-    if (!this._view) { return; }
-
-    this._runner.cancel();
-
-    if (!vscode.workspace.isTrusted) {
-      this._view.webview.postMessage({
-        type: 'error',
-        message: 'Running code is disabled in untrusted workspaces. Trust this workspace to judge solutions.',
-      });
-      done();
-      return;
-    }
-
-    const info = this._getEditorInfo();
-    if (!info.code || !info.lang) {
-      this._view.webview.postMessage({ type: 'error', message: 'No supported file is open in the editor.' });
-      done();
-      return;
-    }
-
-    const [safe] = sanitizeTestCases([msg.testCase]);
-    if (!safe) { done(); return; }
-
-    this._applyConfig();
-    this._runner.setTimeLimit(clampTimeLimit(msg.timeLimit));
-    this._runner.setMemoryLimit(clampMemoryLimitMb(msg.memoryLimit) * 1024 * 1024);
-
-    try {
-      const result = await this._runner.runTest(info.code, info.lang, safe, info.filePath || 'solution');
-      this._view?.webview.postMessage({
-        type: 'testResult',
-        testCaseId: safe.id,
-        result: {
-          status: result.status,
-          executionTimeMs: result.executionTimeMs,
-          memoryKb: result.memoryKb,
-          stdout: result.stdout,
-          stderr: result.stderr,
-          exitCode: result.exitCode,
-          compileError: result.compileError,
-        },
-      });
-    } catch (err: unknown) {
-      this._view?.webview.postMessage({ type: 'error', message: err instanceof Error ? err.message : 'Unknown error during execution.' });
-    }
-
-    done();
-  }
-
-  /* ---- Test case persistence ---- */
-
-  private _persistTestCase(tc: StoredTestCase) {
-    const filePath = this._getEditorInfo().filePath;
-    if (!filePath) { return; }
-    // Sanitise the single inbound case before it ever touches state/disk.
+  private _addTestCase(filePath: string, tc: StoredTestCase) {
+    // Sanitise the single inbound case before it ever touches session state.
     const [safe] = sanitizeTestCases([tc]);
     if (!safe) { return; }
-    this._enqueueIo(async () => {
+    this._enqueueUpdate(async () => {
       const cases = await TestCaseManager.load(filePath);
+      if (cases.length >= MAX_TEST_CASES || cases.some(item => item.id === safe.id)) { return; }
       cases.push(safe);
       await TestCaseManager.save(filePath, cases);
     });
   }
 
-  private _deleteTestCase(id: string) {
-    const filePath = this._getEditorInfo().filePath;
-    if (!filePath) { return; }
-    this._enqueueIo(() => TestCaseManager.remove(filePath, sanitizeId(id)));
-  }
-
-  private _updateTestCase(id: string, field: string, value: unknown) {
-    const filePath = this._getEditorInfo().filePath;
-    if (!filePath) { return; }
+  private _updateTestCase(filePath: string, id: string, field: string, value: unknown) {
     if (field !== 'input' && field !== 'expectedOutput') { return; }
     if (typeof value !== 'string') { return; }
     const clamped = value.length > MAX_FIELD_LENGTH ? value.slice(0, MAX_FIELD_LENGTH) : value;
-    const flush = () => {
-      this._updateTimers.delete(id);
-      this._enqueueIo(() => TestCaseManager.update(filePath, sanitizeId(id), { [field]: clamped }));
-    };
-    const existing = this._updateTimers.get(id);
-    if (existing) { clearTimeout(existing.timer); }
-    this._updateTimers.set(id, { timer: setTimeout(flush, 300), flush });
+    this._enqueueUpdate(() => TestCaseManager.update(filePath, sanitizeId(id), { [field]: clamped }));
   }
 
   /* ---- HTML generation ---- */
@@ -508,67 +422,62 @@ export class JudgeViewProvider implements vscode.WebviewViewProvider {
 </head>
 <body>
 
-  <!-- Header: two fixed rows so the layout never wraps on narrow sidebars -->
-  <div class="header">
-    <div class="header__info">
-      <div class="header__logo">
-        <svg viewBox="0 0 20 20" fill="currentColor"><path d="M10 2L3 9l2 2 5-5 5 5 2-2-7-7zM5 13l-3 3v2h16v-2l-3-3H5z"/></svg>
-        CP Judge
+  <main class="judge">
+    <header class="header">
+      <div class="eyebrow">CP JUDGE</div>
+      <h1 class="header__file" id="file-name">No file open</h1>
+      <p class="header__subtitle" id="file-description">Open a solution to get started</p>
+      <div class="header__limits">
+        <label class="limit-pill" title="Time limit per case in milliseconds">
+          <span class="sr-only">Time limit in milliseconds</span>
+          <input type="number" id="time-limit-input" value="3000" min="500" max="30000" step="500" aria-label="Time limit in milliseconds"><span>ms</span>
+        </label>
+        <label class="limit-pill" title="Memory limit per case in megabytes">
+          <span class="sr-only">Memory limit in megabytes</span>
+          <input type="number" id="memory-limit-input" value="256" min="16" max="4096" step="16" aria-label="Memory limit in megabytes"><span>MB</span>
+        </label>
+        <span class="language-pill hidden" id="lang-badge"></span>
       </div>
-      <div class="header__file" id="file-name">No file open</div>
-      <span class="header__lang-badge hidden" id="lang-badge"></span>
-    </div>
-    <div class="header__limits">
-      <label class="header__limit" for="time-limit-input" title="Time limit per test case (milliseconds)">
-        <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="6"/><polyline points="8 4 8 8 11 10"/></svg>
-        TL:
-        <input type="number" id="time-limit-input" value="3000" min="500" max="30000" step="500"> ms
-      </label>
-      <div class="header__limits-spacer"></div>
-      <label class="header__limit" for="memory-limit-input" title="Memory limit per test case (MB)">
-        <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="5" width="12" height="6" rx="1"/><line x1="5" y1="5" x2="5" y2="3"/><line x1="8" y1="5" x2="8" y2="3"/><line x1="11" y1="5" x2="11" y2="3"/></svg>
-        ML:
-        <input type="number" id="memory-limit-input" value="256" min="16" max="4096" step="16"> MB
-      </label>
-    </div>
-  </div>
+      <button type="button" class="btn btn--run" id="run-all-btn" disabled>
+        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.5v11l9-5.5z"/></svg>
+        <span id="run-all-label">Run all cases</span>
+      </button>
+    </header>
 
-  <!-- Toolbar -->
-  <div class="toolbar" id="toolbar">
-    <div class="toolbar__summary" id="summary-text"><strong>0</strong> test cases</div>
-    <button type="button" class="btn btn--icon" id="collapse-all-btn" title="Collapse / expand all" aria-label="Collapse or expand all test cases">
-      <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 6 8 3 12 6"/><polyline points="4 10 8 13 12 10"/></svg>
-    </button>
-    <button type="button" class="btn btn--primary" id="add-test-btn">
-      <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
-      Add Test
-    </button>
-    <button type="button" class="btn btn--run" id="run-all-btn">
-      <svg class="icon-sm" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.5v11l9-5.5z"/></svg>
-      Run All
-    </button>
-  </div>
+    <section class="progress-summary" aria-label="Test progress">
+      <div class="progress-ring" id="progress-ring" role="progressbar" aria-label="Cases passed" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
+        <svg viewBox="0 0 88 88" aria-hidden="true">
+          <circle class="progress-ring__track" cx="44" cy="44" r="38"/>
+          <circle class="progress-ring__value" id="progress-value" cx="44" cy="44" r="38" pathLength="100"/>
+        </svg>
+        <span class="progress-ring__count" id="progress-count">0/0</span>
+      </div>
+      <div class="progress-summary__copy" role="status" aria-live="polite">
+        <h2 id="summary-title">Ready when you are</h2>
+        <p id="summary-text">Add your first test case</p>
+      </div>
+    </section>
 
-  <!-- Test Cases -->
-  <div class="test-cases" id="test-list"></div>
+    <section class="cases-section" aria-labelledby="cases-heading">
+      <div class="section-heading">
+        <h2 class="eyebrow" id="cases-heading">TEST CASES</h2>
+        <button type="button" class="btn btn--text" id="add-test-btn" aria-label="Add test case">+ Add</button>
+      </div>
+      <ul class="test-cases" id="test-list"></ul>
+      <div class="empty-state" id="empty-state">
+        <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="4" width="22" height="24" rx="4"/><path d="M11 12h10M11 17h10M11 22h6"/></svg>
+        <h3>No test cases yet</h3>
+        <p>Add an input and expected output to start testing your solution.</p>
+      </div>
+    </section>
 
-  <!-- Empty State -->
-  <div class="empty-state" id="empty-state">
-    <svg class="empty-state__icon" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.5">
-      <rect x="6" y="10" width="36" height="28" rx="3"/>
-      <line x1="6" y1="18" x2="42" y2="18"/>
-      <circle cx="12" cy="14" r="1.5" fill="currentColor"/>
-      <circle cx="18" cy="14" r="1.5" fill="currentColor"/>
-      <circle cx="24" cy="14" r="1.5" fill="currentColor"/>
-      <line x1="14" y1="26" x2="34" y2="26"/>
-      <line x1="14" y1="32" x2="28" y2="32"/>
-    </svg>
-    <div class="empty-state__title">No test cases yet</div>
-    <div class="empty-state__desc">Click <strong>"Add Test"</strong> to create your first test case, then hit <strong>"Run All"</strong> to judge your solution.</div>
-  </div>
-
-  <!-- Summary Bar -->
-  <div class="summary-bar hidden" id="summary-bar"></div>
+    <section class="case-detail hidden" id="case-detail" aria-label="Selected test case"></section>
+    <div class="run-error hidden" id="run-error" role="alert"></div>
+    <footer class="run-footer">
+      <div class="metrics hidden" id="summary-bar" aria-label="Run statistics"></div>
+      <p class="last-run" id="last-run">No runs yet</p>
+    </footer>
+  </main>
 
   <script nonce="${nonce}" src="${scriptUri}"></script>
 </body>

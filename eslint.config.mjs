@@ -24,4 +24,10 @@ export default [{
         "no-throw-literal": "warn",
         semi: "warn",
     },
+}, {
+    files: ["**/*.{js,cjs,mjs}"],
+    rules: {
+        "no-unused-vars": "error",
+        eqeqeq: ["warn", "always", { null: "ignore" }],
+    },
 }];

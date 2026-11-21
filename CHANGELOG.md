@@ -5,6 +5,56 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [2.0.0] — 2026-11-21
+
+### Changed
+
+- Redesign the judge panel with a progress ring, compact case list, and case inspector in light, dark, and high-contrast themes.
+- Show submitted-process CPU time on native macOS/Linux builds and explicitly labelled elapsed time on fallback builds. Apply a separate elapsed watchdog in native builds.
+- Compile each submission fresh and give each test its own temporary working directory. Redirect compiler state into disposable directories and keep test-case edits in memory. Existing fixtures remain read-only.
+- Bound fixture imports and result previews. Keep the full captured output up to the execution cap when comparing verdicts.
+
+### Added
+
+- C17 support with the standard math library.
+- Native CPU and peak RSS collection on matching macOS and Linux packages.
+- CI on Windows, macOS, and Linux, plus version-tagged GitHub and Open VSX releases.
+
+### Fixed
+
+- Run empty and whitespace-only inputs and prevent a stale editor context from applying edits or results to another file.
+- Honor the editor language mode, preserve JavaScript `.mjs` behavior, and show compiler diagnostics, output-cap errors, and time-limit types in the inspector.
+- Improve process cleanup on cancellation and preserve successful activation when removal of a legacy build cache fails.
+
+---
+
+## [1.3.1] — 2026-11-12
+
+### Changed
+- Compile each submission afresh, once for Run All or Run One. Do not reuse or retain compiled binaries after a run.
+- Keep test-case edits in memory only; read existing user-supplied fixture files without modifying them.
+- Remove source-name diagnostic logging and the previous version's private build cache.
+- Redirect compiler temporary state, including Go build/module caches, into disposable run directories; disable Go tool telemetry there.
+- Wait for temporary-file cleanup on success, failure, cancellation, and extension deactivation. Compilation and cleanup remain excluded from reported runtimes.
+
+---
+
+## [1.3.0] — 2026-11-12
+
+### Added
+- **Rust support** — detect `.rs` files and the Rust editor language mode, compile single-file solutions with `rustc -O --edition=2021`, and judge them with the existing Run One / Run All flows.
+- **Go support** — compile single-file solutions with `go build -trimpath`, with a separate first-build timeout and a sorting example using the shared test suite.
+- **Peak memory at exit** on macOS/Linux when the system time utility supports it, including for processes too short-lived to sample reliably. Unavailable readings are displayed as N/A.
+- **CP Judge Output channel** — show the active extension version and build-cache hits or compilations.
+
+### Changed
+- Reuse the most recent unchanged successful compiled build for Run One and Run All, avoiding repeated compilation and cold executable launches. Builds live in private extension storage; each run retains a fresh working directory.
+- Refill free execution workers immediately instead of waiting for all tests in a fixed batch.
+- Clarify that per-test timings include process startup and that the summary adds overlapping per-test runtimes.
+- Keep the last successful compiled build across webview recreation; release it on extension deactivation.
+
+---
+
 ## [1.2.0] — 2026-06-30
 
 ### Added

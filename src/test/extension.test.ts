@@ -1,15 +1,14 @@
-import * as assert from 'assert';
-
-// You can import and use all API from the 'vscode' module
-// as well as import your extension to test it
+import * as assert from 'node:assert/strict';
 import * as vscode from 'vscode';
-// import * as myExtension from '../../extension';
 
-suite('Extension Test Suite', () => {
-	vscode.window.showInformationMessage('Start all tests.');
-
-	test('Sample test', () => {
-		assert.strictEqual(-1, [1, 2, 3].indexOf(5));
-		assert.strictEqual(-1, [1, 2, 3].indexOf(0));
-	});
+suite('Extension activation', () => {
+  test('activates and registers its public commands in VS Code', async () => {
+    const extension = vscode.extensions.getExtension('harshdhiman.cp-judge');
+    assert.ok(extension, 'Extension must be installed in the test host');
+    await extension.activate();
+    assert.strictEqual(extension.isActive, true);
+    const commands = await vscode.commands.getCommands(true);
+    assert.ok(commands.includes('judge.openPanel'));
+    assert.ok(commands.includes('judge.runAllTests'));
+  });
 });

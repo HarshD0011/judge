@@ -1,573 +1,384 @@
-/* ============================================================
-   CP Code Judge — Webview Main Script
-   Handles all UI logic, messaging, test case management,
-   diff rendering, and interaction with the extension host.
-   ============================================================ */
-
-// @ts-nocheck — this file runs inside the webview, not the extension host.
-
+/* CP Judge panel. Test data and results live only in this webview session. */
 (function () {
   const vscode = acquireVsCodeApi();
-
-  /* ---- Constants ---- */
-  const VALID_VERDICTS = new Set(['AC', 'WA', 'TLE', 'MLE', 'RE', 'CE']);
-
-  /* ---- State ---- */
-  let state = {
-    testCases: [],
-    results: {},        // { [id]: { status, executionTimeMs, memoryKb, stdout, stderr, exitCode, compileError } }
-    filePath: null,
-    fileName: null,
-    langId: null,
-    langName: null,
-    isRunning: false,
-    runningIds: new Set(), // ids of individually-running tests
-    timeLimit: 3000,
-    memoryLimit: 256, // MB
+  const VERDICTS = {
+    AC: 'Accepted', WA: 'Wrong answer', TLE: 'Time limit exceeded',
+    MLE: 'Memory limit exceeded', RE: 'Runtime error', CE: 'Compilation error',
   };
-
-  /* ---- DOM refs ---- */
-  const $fileName = document.getElementById('file-name');
-  const $langBadge = document.getElementById('lang-badge');
-  const $runAllBtn = document.getElementById('run-all-btn');
-  const $addTestBtn = document.getElementById('add-test-btn');
-  const $testList = document.getElementById('test-list');
-  const $emptyState = document.getElementById('empty-state');
-  const $summaryBar = document.getElementById('summary-bar');
-  const $timeLimitInput = document.getElementById('time-limit-input');
-  const $memoryLimitInput = document.getElementById('memory-limit-input');
-  const $summaryText = document.getElementById('summary-text');
-  const $collapseAllBtn = document.getElementById('collapse-all-btn');
-
-  /* ==========================
-     ICONS (inline SVG)
-     ========================== */
-
+  const VALID_VERDICTS = new Set(Object.keys(VERDICTS));
   const ICONS = {
-    chevron: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="6 4 10 8 6 12"/></svg>`,
-    play: `<svg viewBox="0 0 16 16" fill="currentColor"><path d="M4 2.5v11l9-5.5z"/></svg>`,
-    plus: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>`,
-    trash: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><polyline points="3 4 4 14 12 14 13 4"/><line x1="2" y1="4" x2="14" y2="4"/><path d="M6 4V2h4v2"/></svg>`,
-    clock: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><polyline points="8 4 8 8 11 10"/></svg>`,
-    memory: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2" y="5" width="12" height="6" rx="1"/><line x1="5" y1="5" x2="5" y2="3"/><line x1="8" y1="5" x2="8" y2="3"/><line x1="11" y1="5" x2="11" y2="3"/></svg>`,
-    code: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><polyline points="5 3 1 8 5 13"/><polyline points="11 3 15 8 11 13"/></svg>`,
-    file: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M9 1H4a1 1 0 00-1 1v12a1 1 0 001 1h8a1 1 0 001-1V5L9 1z"/><polyline points="9 1 9 5 13 5"/></svg>`,
-    gavel: `<svg viewBox="0 0 20 20" fill="currentColor"><path d="M10 2L3 9l2 2 5-5 5 5 2-2-7-7zM5 13l-3 3v2h16v-2l-3-3H5z"/></svg>`,
-    collapseAll: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 6 8 3 12 6"/><polyline points="4 10 8 13 12 10"/></svg>`,
+    check: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 8 3 3 5-6"/></svg>',
+    cross: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m4 4 8 8m0-8-8 8"/></svg>',
+    clock: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 4.5V8l2.5 1.5"/></svg>',
+    pending: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5"/></svg>',
+    play: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M4 2.5v11l9-5.5z"/></svg>',
   };
-
-  /* ==========================
-     RENDERING
-     ========================== */
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    testCases: [], results: Object.create(null), filePath: null, fileName: null, langName: null,
+    isRunning: false, runningIds: new Set(), selectedId: null, editing: false,
+    timeLimit: 3000, memoryLimit: 256, lastRunAt: null, error: null,
+    contextId: null, trusted: false, maxTestCases: 0, maxFieldLength: 0,
+  };
+  const busy = () => state.isRunning || state.runningIds.size > 0;
+  const canRun = () => state.trusted && state.langName;
+  const post = message => vscode.postMessage({ ...message, contextId: state.contextId });
+  const results = () => state.testCases.map(tc => state.results[tc.id]).filter(r => r && VALID_VERDICTS.has(r.status));
+  const status = (id) => VALID_VERDICTS.has(state.results[id]?.status) ? state.results[id].status : '';
 
   function render() {
     renderHeader();
-    renderToolbar();
-    renderTestCases();
-    renderSummaryBar();
+    renderProgress();
+    renderCases();
+    renderDetail();
+    renderFooter();
   }
 
   function renderHeader() {
-    if (state.fileName) {
-      $fileName.textContent = state.fileName;
-      $fileName.title = state.filePath || '';
-      $fileName.classList.remove('hidden');
-    } else {
-      $fileName.textContent = 'No file open';
-      $fileName.title = '';
-      $fileName.classList.remove('hidden');
-    }
-
-    if (state.langName) {
-      $langBadge.textContent = state.langName;
-      $langBadge.className = `header__lang-badge header__lang-badge--${state.langId || ''}`;
-      $langBadge.classList.remove('hidden');
-    } else {
-      $langBadge.classList.add('hidden');
-    }
-
-    $runAllBtn.disabled = state.isRunning || state.runningIds.size > 0 || state.testCases.length === 0;
-    if (state.testCases.length === 0) {
-      $runAllBtn.title = 'Add at least one test case to run';
-    } else if (state.isRunning || state.runningIds.size > 0) {
-      $runAllBtn.title = 'Tests are currently running…';
-    } else {
-      $runAllBtn.title = '';
-    }
-    $timeLimitInput.value = state.timeLimit;
-    $memoryLimitInput.value = state.memoryLimit;
+    $('file-name').textContent = state.fileName || 'No file open';
+    $('file-name').title = state.filePath || '';
+    $('file-description').textContent = !state.fileName ? 'Open a solution to get started' :
+      !state.langName ? 'Choose a supported language to run cases' :
+        !state.trusted ? 'Running is disabled in Restricted Mode' : 'Local test suite';
+    $('lang-badge').textContent = state.langName || '';
+    $('lang-badge').classList.toggle('hidden', !state.langName);
+    $('time-limit-input').value = state.timeLimit;
+    $('memory-limit-input').value = state.memoryLimit;
+    $('time-limit-input').disabled = busy();
+    $('memory-limit-input').disabled = busy();
+    $('add-test-btn').disabled = busy() || !state.fileName || state.testCases.length >= state.maxTestCases;
+    $('add-test-btn').title = state.maxTestCases && state.testCases.length >= state.maxTestCases
+      ? `Up to ${state.maxTestCases} test cases per file` : '';
+    $('run-all-btn').disabled = busy() || !canRun() || !state.testCases.length;
+    $('run-all-btn').classList.toggle('is-running', busy());
+    $('run-all-btn').setAttribute('aria-busy', String(busy()));
+    $('run-all-label').textContent = busy() ? 'Running cases…' : 'Run all cases';
+    $('run-all-btn').title = !state.langName ? 'Open a supported source file to run cases' :
+      !state.trusted ? 'Trust the workspace to run cases' : !state.testCases.length ? 'Add a test case to get started' : 'Run all cases (Cmd+Alt+R / Ctrl+Alt+R)';
   }
 
-  function renderToolbar() {
+  function renderProgress() {
     const total = state.testCases.length;
-    const validResults = Object.values(state.results).filter(r => !r._needsInput);
-    const ac = validResults.filter(r => r.status === 'AC').length;
-    if (validResults.length > 0) {
-      $summaryText.innerHTML = `<strong>${ac}/${total}</strong> passed`;
-    } else {
-      $summaryText.innerHTML = `<strong>${total}</strong> test case${total === 1 ? '' : 's'}`;
-    }
+    const current = results();
+    const passed = current.filter(r => r.status === 'AC').length;
+    const failed = current.filter(r => r.status !== 'AC');
+    $('progress-count').textContent = `${passed}/${total}`;
+    $('progress-ring').setAttribute('aria-valuemax', String(total));
+    $('progress-ring').setAttribute('aria-valuenow', String(passed));
+    $('progress-ring').setAttribute('aria-valuetext', `${passed} of ${total} cases passed`);
+    // CSSOM property assignment works under the webview's strict CSP.
+    $('progress-value').style.strokeDasharray = `${total ? passed / total * 100 : 0} 100`;
+    $('summary-title').textContent = busy() ? 'Judging your solution' : state.error ? 'Run interrupted' :
+      passed === total && total > 0 ? 'All cases accepted' : failed.length ? 'Not yet accepted' : 'Ready to run';
+    const descriptions = { WA: 'wrong', TLE: 'time limit', MLE: 'memory limit', RE: 'runtime error', CE: 'compile error' };
+    const breakdown = Object.entries(descriptions).map(([key, label]) => {
+      const count = failed.filter(r => r.status === key).length;
+      return count ? `${count} ${label}${count > 1 && (key === 'RE' || key === 'CE') ? 's' : ''}` : '';
+    }).filter(Boolean);
+    $('summary-text').textContent = state.isRunning ? `${current.length} of ${total} cases finished` :
+      busy() ? 'Running the selected case' :
+      state.error ? 'Review the error below and try again' :
+          breakdown.length ? breakdown.join(' · ') : passed === total && total > 0 ? `${total} of ${total} passed` :
+            total ? `${total} case${total === 1 ? '' : 's'} ready to run` : 'Add your first test case';
   }
 
-
-
-  function renderTestCases() {
-    if (state.testCases.length === 0) {
-      $testList.replaceChildren();
-      $emptyState.classList.remove('hidden');
-      return;
-    }
-
-    $emptyState.classList.add('hidden');
-    $testList.innerHTML = state.testCases.map((tc, i) => renderTestCard(tc, i)).join('');
-    applyStagger();
+  function resultIcon(verdict, running = false) {
+    if (running) { return '<span class="spinner"></span>'; }
+    return ICONS[verdict === 'AC' ? 'check' : verdict === 'TLE' ? 'clock' : verdict ? 'cross' : 'pending'];
   }
 
-  /** Safely look up a card by id, escaping the value for the CSS selector. */
-  function selectCardById(id) {
-    const safe = globalThis.CSS?.escape ? globalThis.CSS.escape(id) : String(id).replace(/["\\\]]/g, String.raw`\$&`);
-    return $testList.querySelector(`[data-id="${safe}"]`);
+  function timing(result) {
+    const ms = Number.isFinite(result.executionTimeMs) ? result.executionTimeMs : 0;
+    const cpu = result.timingMode === 'cpu';
+    const text = cpu && ms < 1 ? '<1' : cpu ? ms.toFixed(1).replace(/\.0$/, '') : String(Math.round(ms));
+    const title = cpu ? `Submitted-process CPU time: ${ms.toFixed(3)} ms. Elapsed: ${(result.wallTimeMs ?? ms).toFixed(1)} ms. Compilation and cleanup excluded.` :
+      'Elapsed runtime (CPU accounting unavailable). Compilation and cleanup excluded.';
+    return { text: `${text} ms`, mode: cpu ? 'CPU' : 'wall', title };
   }
 
-  /** Set the staggered-entrance index via CSSOM (CSP-safe, no inline style attr). */
-  function applyStagger() {
-    const cards = $testList.children;
-    for (let i = 0; i < cards.length; i++) {
-      cards[i].style.setProperty('--i', i);
-    }
-  }
-
-  /**
-   * Update a single test card in place instead of re-rendering the whole list.
-   * Keeps O(1) DOM work per incoming result and preserves focus/scroll of
-   * other cards (important while a run streams results in).
-   */
-  function updateTestCard(id) {
-    const index = state.testCases.findIndex((t) => t.id === id);
-    if (index === -1) { return; }
-    const card = selectCardById(id);
-    if (!card) { renderTestCases(); return; }
-
-    const tmp = document.createElement('div');
-    tmp.innerHTML = renderTestCard(state.testCases[index], index);
-    const next = tmp.firstElementChild;
-    next.style.setProperty('--i', index);
-    // Suppress the slide-in animation when updating an existing card so incoming
-    // results don't cause visible re-entrance glitches.
-    next.classList.add('test-card--updated');
-    card.replaceWith(next);
-  }
-
-  function buildResultDisplay(result, statusRaw, isThisRunning) {
-    if (result) {
-      const timeMs = typeof result.executionTimeMs === 'number' ? result.executionTimeMs : 0;
-      const memHtml = result.memoryKb == null
-        ? ''
-        : `<span class="test-card__metric test-card__metric--mem">${ICONS.memory} ${formatMemory(result.memoryKb)}</span>`;
-      return {
-        metricsHtml: `
-        <div class="test-card__stats">
-          <span class="test-card__metric test-card__time">${ICONS.clock} ${timeMs} ms</span>
-          ${memHtml}
-        </div>
-      `,
-        verdictHtml: `<span class="verdict-badge verdict-badge--${statusRaw.toLowerCase()}">${escapeHtml(statusRaw)}</span>`,
-      };
-    }
-    return {
-      metricsHtml: '',
-      verdictHtml: state.isRunning || isThisRunning ? `<div class="spinner"></div>` : '',
-    };
-  }
-
-  function buildBodyExtra(result, tc) {
-    if (!result) { return ''; }
-    if (result.status === 'WA') {
-      return renderDiff(tc.expectedOutput, result.stdout);
-    }
-    if (result.status === 'CE' && result.compileError) {
-      return `<div class="compile-error">${escapeHtml(result.compileError)}</div>`;
-    }
-    if (result.status === 'RE' && result.stderr) {
-      return `<div class="compile-error">${escapeHtml(result.stderr)}</div>`;
-    }
-    return '';
-  }
-
-  function renderTestCard(tc, index) {
+  function renderRow(tc, index) {
+    const verdict = status(tc.id);
+    const running = (state.isRunning || state.runningIds.has(tc.id)) && !state.results[tc.id];
+    const selected = state.selectedId === tc.id;
     const result = state.results[tc.id];
-    const isThisRunning = state.runningIds.has(tc.id);
-    // Validate status against known verdicts before using in class/text so a
-    // crafted message can't inject CSS or HTML content via this field.
-    const statusRaw = result?.status && VALID_VERDICTS.has(result.status) ? result.status : '';
-    const statusClass = statusRaw ? `test-card--${statusRaw.toLowerCase()}` : '';
-    const runningClass = (state.isRunning || isThisRunning) && !result ? 'test-card--running' : '';
-    // Auto-collapse passing tests; keep failing ones open so the diff/error shows.
-    const collapsedClass = statusRaw === 'AC' ? 'test-card--collapsed' : '';
-    const label = `Test #${index + 1}`;
-    const id = escapeHtml(tc.id);
+    const time = verdict && verdict !== 'CE' ? timing(result) : null;
+    const label = running ? 'Running' : VERDICTS[verdict] || 'Not run';
+    return `<li class="test-case" data-id="${escapeHtml(tc.id)}">
+      <button type="button" class="case-row ${selected ? 'is-selected' : ''} ${verdict ? `verdict-${verdict.toLowerCase()}` : ''}"
+        data-action="select" data-id="${escapeHtml(tc.id)}" aria-expanded="${selected}" aria-controls="case-detail" aria-label="Case ${index + 1}: ${label}">
+        <span class="status-icon" aria-hidden="true">${resultIcon(verdict, running)}</span>
+        <span class="case-row__name">Case #${index + 1}</span>
+        ${verdict ? `<span class="verdict-badge">${verdict}</span>` : ''}
+        <span class="case-row__time" ${time ? `title="${escapeHtml(time.title)}"` : ''}>${time ? `${escapeHtml(time.text)} <small>${time.mode}</small>` : running ? 'Running…' : '—'}</span>
+      </button>
+    </li>`;
+  }
 
-    const needsInput = result?._needsInput === true;
-    const runBtnDisabled = state.isRunning || isThisRunning ? 'disabled' : '';
-    let metricsHtml, verdictHtml;
-    if (needsInput) {
-      metricsHtml = '';
-      verdictHtml = `<span class="needs-input-badge" title="Fill in the input field before running">⚠&thinsp;Add input</span>`;
+  function renderCases() {
+    $('test-list').innerHTML = state.testCases.map(renderRow).join('');
+    $('empty-state').classList.toggle('hidden', state.testCases.length > 0);
+    if (!state.fileName) {
+      $('empty-state').querySelector('h3').textContent = 'No source file open';
+      $('empty-state').querySelector('p').textContent = 'Open a C, C++, Rust, Go, Python, Java, or JavaScript file to get started.';
     } else {
-      ({ metricsHtml, verdictHtml } = buildResultDisplay(result, statusRaw, isThisRunning));
+      $('empty-state').querySelector('h3').textContent = 'No test cases yet';
+      $('empty-state').querySelector('p').textContent = 'Add an input and expected output to start testing your solution.';
     }
-    const bodyExtra = buildBodyExtra(result, tc);
-    const actualOutputHtml = result?.stdout !== undefined && result.status !== 'CE' && result.status !== 'WA'
-      ? `
-        <div>
-          <div class="test-card__field-label">Actual Output</div>
-          <textarea class="test-card__textarea test-card__textarea--readonly" readonly>${escapeHtml(result.stdout)}</textarea>
-        </div>
-      `
-      : '';
+  }
 
-    return `
-      <div class="test-card ${statusClass} ${runningClass} ${collapsedClass}" data-id="${id}">
-        <div class="test-card__header" data-action="toggle" data-id="${id}">
-          <span class="test-card__chevron">${ICONS.chevron}</span>
-          <span class="test-card__label">${escapeHtml(label)}</span>
-          <div class="test-card__right">
-            <div class="test-card__actions">
-              <button type="button" class="btn btn--icon btn--run-one test-card__run" data-action="run-one" data-id="${id}" title="Run this test" aria-label="Run this test" ${runBtnDisabled}>
-                ${ICONS.play}
-              </button>
-              <button type="button" class="btn btn--icon btn--danger test-card__delete" data-action="delete" data-id="${id}" title="Delete test case" aria-label="Delete test case">
-                ${ICONS.trash}
-              </button>
-            </div>
-            ${metricsHtml}
-            ${verdictHtml}
-          </div>
+  function updateRow(id) {
+    const index = state.testCases.findIndex(tc => tc.id === id);
+    if (index < 0) { return; }
+    const row = [...$('test-list').children].find(el => el.dataset.id === id);
+    if (!row) { return; }
+    const template = document.createElement('template');
+    template.innerHTML = renderRow(state.testCases[index], index);
+    const focused = row.contains(document.activeElement);
+    row.replaceWith(template.content.firstElementChild);
+    if (focused) { [...$('test-list').children].find(el => el.dataset.id === id)?.querySelector('button').focus(); }
+  }
+
+  function renderDetail() {
+    const tc = state.testCases.find(tc => tc.id === state.selectedId);
+    $('case-detail').classList.toggle('hidden', !tc);
+    if (!tc) { $('case-detail').replaceChildren(); return; }
+    const index = state.testCases.indexOf(tc) + 1;
+    const verdict = status(tc.id);
+    const result = state.results[tc.id];
+    const editing = state.editing || !verdict;
+    $('case-detail').className = `case-detail ${verdict && !editing ? `verdict-${verdict.toLowerCase()}` : ''}`;
+    const disabled = busy() ? 'disabled' : '';
+    let content;
+    if (editing) {
+      content = `<div class="case-editor">
+        <label class="field-label" for="case-input">Input</label>
+        <textarea id="case-input" data-field="input" spellcheck="false" maxlength="${state.maxFieldLength}" placeholder="Optional standard input" ${disabled}></textarea>
+        <label class="field-label" for="case-expected">Expected output</label>
+        <textarea id="case-expected" data-field="expectedOutput" spellcheck="false" maxlength="${state.maxFieldLength}" placeholder="Expected standard output" ${disabled}></textarea>
+      </div>`;
+    } else if (verdict === 'WA') {
+      content = renderDiff(tc.expectedOutput, result.stdout);
+    } else if (verdict === 'CE' || verdict === 'RE') {
+      const diagnostic = verdict === 'CE' ? 'Compiler output' :
+        result.outputLimitExceeded ? 'Output exceeded the 1 MB stream limit' :
+          result.exitCode == null ? 'Process terminated' : `Process exited with code ${result.exitCode}`;
+      content = `<div class="field-label">${escapeHtml(diagnostic)}</div>
+        <pre class="error-output">${escapeHtml(result.compileError || result.stderr || 'No error output was captured.')}</pre>`;
+    } else {
+      content = verdict === 'AC' ? `<div class="field-label expected-label">Output</div><pre class="output">${escapeHtml(result.stdout) || '(empty output)'}</pre>` :
+        `<p class="detail-note">${verdict === 'TLE' ? `This case exceeded the ${result.timeLimitKind === 'cpu' ? 'CPU time limit' :
+          result.timingMode === 'cpu' ? 'elapsed-time watchdog' : 'elapsed-time limit'}.` : 'This case exceeded the memory limit.'} Adjust the limits above or review your solution.</p>`;
+    }
+    const time = result && verdict && verdict !== 'CE' ? timing(result) : null;
+    const memoryTitle = result?.memoryIsPeak ? 'Peak resident memory recorded at process exit' : 'Highest captured sample; actual peak may be higher';
+    $('case-detail').innerHTML = `
+      <header class="case-detail__header">
+        <span class="detail-icon status-icon" aria-hidden="true">${resultIcon(editing ? '' : verdict)}</span>
+        <div><h2>${editing ? `Case #${index}` : VERDICTS[verdict]}</h2><p>${editing ? 'Input & expected output' : `on case #${index} of ${state.testCases.length}`}</p></div>
+        <button type="button" class="btn btn--icon detail-close" data-action="close" aria-label="Close case details">${ICONS.cross}</button>
+      </header>
+      <div class="case-detail__body">
+        ${content}
+        ${!editing && result?.outputPreviewTruncated ? '<p class="detail-note">The output preview is truncated.</p>' : ''}
+        ${!editing && (time || result?.memoryKb != null) ? `<p class="detail-measurements">${time ? `<span title="${escapeHtml(time.title)}">${escapeHtml(time.text)} ${time.mode}</span>` : ''}${result?.memoryKb != null ? `<span title="${memoryTitle}">${formatMemory(result.memoryKb)} ${result.memoryIsPeak ? 'peak' : 'sampled'}</span>` : verdict !== 'CE' ? '<span>Memory N/A</span>' : ''}</p>` : ''}
+        <div class="detail-actions">
+          <button type="button" class="btn btn--primary" data-action="run-one" ${busy() || !canRun() ? 'disabled' : ''}>${ICONS.play} Run case</button>
+          ${editing ? '' : `<button type="button" class="btn btn--secondary" data-action="edit" ${disabled}>Edit case</button>`}
+          <button type="button" class="btn btn--danger" data-action="delete" ${disabled} aria-label="Delete case ${index}">Delete</button>
         </div>
-        <div class="test-card__body">
-          <div>
-            <div class="test-card__field-label">Input</div>
-            <textarea class="test-card__textarea" data-field="input" data-id="${id}" placeholder="(empty)">${escapeHtml(tc.input)}</textarea>
-          </div>
-          <div>
-            <div class="test-card__field-label">Expected Output</div>
-            <textarea class="test-card__textarea" data-field="expectedOutput" data-id="${id}" placeholder="Expected output...">${escapeHtml(tc.expectedOutput)}</textarea>
-          </div>
-          ${actualOutputHtml}
-          ${bodyExtra}
-        </div>
-      </div>
-    `;
+      </div>`;
+    if (editing) {
+      $('case-input').value = tc.input;
+      $('case-expected').value = tc.expectedOutput;
+    }
   }
 
   function renderDiff(expected, actual) {
-    const expLines = (expected || '').replaceAll('\r\n', '\n').split('\n');
-    const actLines = (actual || '').replaceAll('\r\n', '\n').split('\n');
-    const maxLen = Math.max(expLines.length, actLines.length);
-
-    let expHtml = '';
-    let actHtml = '';
-
-    for (let i = 0; i < maxLen; i++) {
-      const e = expLines[i] ?? '';
-      const a = actLines[i] ?? '';
-      const match = e.trimEnd() === a.trimEnd();
-      const cls = match ? 'diff-line--match' : 'diff-line--added';
-      const clsA = match ? 'diff-line--match' : 'diff-line--removed';
-
-      expHtml += `<div class="${cls}">${escapeHtml(e) || ' '}</div>`;
-      actHtml += `<div class="${clsA}">${escapeHtml(a) || ' '}</div>`;
+    const previewLength = 64 * 1024;
+    const lineLimit = 400;
+    const normalize = value => (value || '').slice(0, previewLength).replaceAll('\r\n', '\n').trimEnd().split('\n', lineLimit + 1);
+    const exp = normalize(expected);
+    const act = normalize(actual);
+    let left = '', right = '';
+    const visibleLines = Math.max(exp.length, act.length);
+    for (let i = 0; i < Math.min(lineLimit, visibleLines); i++) {
+      const same = (exp[i] ?? '').trimEnd() === (act[i] ?? '').trimEnd();
+      left += `<div class="${same ? '' : 'diff-added'}">${escapeHtml(exp[i] ?? '') || ' '}</div>`;
+      right += `<div class="${same ? '' : 'diff-removed'}">${escapeHtml(act[i] ?? '') || ' '}</div>`;
     }
-
-    return `
-      <div class="diff-view">
-        <div class="diff-view__panel">
-          <div class="diff-view__header diff-view__header--expected">Expected</div>
-          <div class="diff-view__content">${expHtml}</div>
-        </div>
-        <div class="diff-view__panel">
-          <div class="diff-view__header diff-view__header--actual">Actual</div>
-          <div class="diff-view__content">${actHtml}</div>
-        </div>
-      </div>
-    `;
+    return `<div class="diff-view"><div><h3 class="field-label expected-label">Expected</h3><pre class="output">${left}</pre></div>
+      <div><h3 class="field-label actual-label">Actual</h3><pre class="output">${right}</pre></div></div>
+      <p class="detail-note">${visibleLines > lineLimit || expected.length > previewLength ?
+        'Showing the start of the comparison. ' : ''}Trailing whitespace is ignored.</p>`;
   }
 
-  function renderSummaryBar() {
-    const results = Object.values(state.results).filter(r => !r._needsInput);
-    if (results.length === 0) {
-      $summaryBar.classList.add('hidden');
-      return;
-    }
-    $summaryBar.classList.remove('hidden');
-
-    const counts = { AC: 0, WA: 0, TLE: 0, MLE: 0, RE: 0, CE: 0 };
-    let totalTime = 0;
-    let peakMem = 0;
-    results.forEach(r => {
-      // Only tally known verdicts — avoids polluting the counts object with
-      // arbitrary keys from a crafted message.
-      if (VALID_VERDICTS.has(r.status)) { counts[r.status]++; }
-      totalTime += typeof r.executionTimeMs === 'number' ? r.executionTimeMs : 0;
-      if (typeof r.memoryKb === 'number' && r.memoryKb > peakMem) { peakMem = r.memoryKb; }
+  function renderFooter() {
+    const current = results();
+    $('summary-bar').classList.toggle('hidden', !current.length);
+    let cpu = 0, wall = 0, cpuCount = 0, wallCount = 0;
+    current.filter(r => r.status !== 'CE').forEach(r => {
+      if (r.timingMode === 'cpu') { cpu += r.executionTimeMs || 0; cpuCount++; }
+      else { wall += r.executionTimeMs || 0; wallCount++; }
     });
-
-    $summaryBar.innerHTML = `
-      ${Object.entries(counts).filter(([, v]) => v > 0).map(([k, v]) => `
-        <div class="summary-bar__stat">
-          <span class="summary-bar__dot summary-bar__dot--${k.toLowerCase()}"></span>
-          ${v} ${k}
-        </div>
-      `).join('')}
-      <div class="summary-bar__spacer"></div>
-      ${peakMem > 0 ? `<div class="summary-bar__total-time">${ICONS.memory} Peak: ${formatMemory(peakMem)}</div>` : ''}
-      <div class="summary-bar__total-time">${ICONS.clock} Total: ${totalTime} ms</div>
-    `;
+    const memories = current.filter(r => r.memoryKb != null);
+    const allPeaks = memories.length > 0 && memories.every(r => r.memoryIsPeak);
+    const memory = memories.length ? Math.max(...memories.map(r => r.memoryKb)) : null;
+    const timeValue = cpuCount ? cpu < 1 ? '&lt;1 ms' : formatDuration(cpu) : wallCount ? formatDuration(wall) : '—';
+    $('summary-bar').innerHTML = `<div class="metric" title="Sum of test runtimes. Compilation and cleanup excluded; parallel tests can overlap.">
+        <span>${cpuCount ? 'CPU TIME' : 'WALL TIME'}</span><strong>${timeValue}</strong>${cpuCount && wallCount ? `<small>+ ${formatDuration(wall)} wall</small>` : ''}</div>
+      <div class="metric" title="${allPeaks ? 'Largest recorded peak resident memory across tests' : 'Largest available resident memory reading; sampled readings can miss the peak'}">
+        <span>${allPeaks ? 'PEAK MEM' : 'MEMORY'}</span><strong>${memory == null ? 'N/A' : formatMemory(memory)}</strong></div>
+      <div class="metric"><span>PASSED</span><strong>${current.filter(r => r.status === 'AC').length}/${state.testCases.length}</strong></div>`;
+    updateLastRun();
+    $('run-error').classList.toggle('hidden', !state.error);
+    $('run-error').textContent = state.error || '';
   }
 
-  /* ==========================
-     EVENT LISTENERS
-     ========================== */
-
-  /**
-   * Delegated listeners — bound ONCE to the list container instead of to every
-   * card on every render. This keeps re-renders cheap and avoids leaking
-   * listeners as cards are added/removed.
-   */
-  function setupDelegatedListeners() {
-    $testList.addEventListener('click', (e) => {
-      const runOneEl = e.target.closest('[data-action="run-one"]');
-      if (runOneEl) {
-        const id = runOneEl.dataset.id;
-        if (state.isRunning || state.runningIds.has(id)) { return; }
-        const tc = state.testCases.find(t => t.id === id);
-        if (!tc) { return; }
-        if (!tc.input.trim()) {
-          state.results[id] = { _needsInput: true };
-          updateTestCard(id);
-          return;
-        }
-        delete state.results[id];
-        state.runningIds.add(id);
-        updateTestCard(id);
-        renderToolbar();
-        renderHeader();
-        vscode.postMessage({
-          type: 'runOne',
-          testCase: tc,
-          timeLimit: state.timeLimit,
-          memoryLimit: state.memoryLimit,
-        });
-        return;
-      }
-
-      const deleteEl = e.target.closest('[data-action="delete"]');
-      if (deleteEl) {
-        const id = deleteEl.dataset.id;
-        state.testCases = state.testCases.filter(tc => tc.id !== id);
-        delete state.results[id];
-        vscode.postMessage({ type: 'deleteTestCase', id });
-        render();
-        return;
-      }
-
-      const toggleEl = e.target.closest('[data-action="toggle"]');
-      if (toggleEl) {
-        toggleEl.closest('.test-card')?.classList.toggle('test-card--collapsed');
-      }
-    });
-
-    $testList.addEventListener('change', (e) => {
-      const el = e.target.closest('[data-field][data-id]');
-      if (!el) { return; }
-      const { id, field } = el.dataset;
-      const tc = state.testCases.find(t => t.id === id);
-      if (tc) {
-        tc[field] = el.value;
-        // Clear the "Add input" warning once the user has provided input.
-        if (field === 'input' && el.value.trim() && state.results[id]?._needsInput) {
-          delete state.results[id];
-          updateTestCard(id);
-        }
-        vscode.postMessage({ type: 'updateTestCase', id, field, value: el.value });
-      }
-    });
+  function updateLastRun() {
+    const seconds = state.lastRunAt ? (Date.now() - state.lastRunAt) / 1000 : 0;
+    const age = seconds < 60 ? 'just now' : seconds < 3600 ? `${Math.floor(seconds / 60)} min ago` : `${Math.floor(seconds / 3600)} hr ago`;
+    $('last-run').textContent = busy() ? 'Running · results update live' : state.lastRunAt ? `Last run · ${age}` : 'No runs yet';
   }
 
-  // Run All
-  $runAllBtn.addEventListener('click', () => {
-    if (state.isRunning || state.runningIds.size > 0) { return; }
-    const toRun = state.testCases.filter(tc => tc.input.trim() !== '');
-    const noInput = state.testCases.filter(tc => tc.input.trim() === '');
+  function startRun(id = null) {
+    if (busy() || !canRun()) { return; }
+    const chosen = id ? state.testCases.filter(tc => tc.id === id) : state.testCases;
+    if (!chosen.length) { return; }
+    state.error = null;
+    if (!id) { state.results = Object.create(null); state.selectedId = null; state.editing = false; }
+    for (const tc of chosen) { delete state.results[tc.id]; }
+    if (id) { state.runningIds.add(id); }
+    else { state.isRunning = true; }
+    render();
+    post({ type: id ? 'runOne' : 'runAll', id: id ?? undefined, timeLimit: state.timeLimit, memoryLimit: state.memoryLimit });
+  }
 
-    state.results = {};
-    for (const tc of noInput) { state.results[tc.id] = { _needsInput: true }; }
+  $('test-list').addEventListener('click', event => {
+    const row = event.target.closest('[data-action="select"]');
+    if (!row) { return; }
+    state.selectedId = state.selectedId === row.dataset.id ? null : row.dataset.id;
+    state.editing = false;
+    renderCases();
+    renderDetail();
+    if (state.selectedId) { $('case-detail').scrollIntoView({ block: 'nearest' }); }
+    // Keep the row focused after rendering so keyboard navigation stays in the list.
+    [...$('test-list').children].find(el => el.dataset.id === row.dataset.id)?.querySelector('button').focus({ preventScroll: true });
+  });
 
-    if (toRun.length === 0) {
+  $('case-detail').addEventListener('click', event => {
+    const action = event.target.closest('[data-action]')?.dataset.action;
+    if (!action) { return; }
+    if (action === 'close') {
+      const id = state.selectedId;
+      state.selectedId = null;
+      renderCases(); renderDetail();
+      [...$('test-list').children].find(el => el.dataset.id === id)?.querySelector('button').focus();
+    } else if (!busy() && action === 'run-one') { startRun(state.selectedId); }
+    else if (!busy() && action === 'edit') { state.editing = true; renderDetail(); $('case-input')?.focus(); }
+    else if (!busy() && action === 'delete') {
+      const id = state.selectedId;
+      state.testCases = state.testCases.filter(tc => tc.id !== id);
+      delete state.results[id];
+      state.selectedId = null;
+      post({ type: 'deleteTestCase', id });
       render();
-      return;
+      $('add-test-btn').focus();
     }
-
-    state.isRunning = true;
-    const tlParsed = Number.parseInt($timeLimitInput.value, 10);
-    const mlParsed = Number.parseInt($memoryLimitInput.value, 10);
-    state.timeLimit = Number.isFinite(tlParsed) && tlParsed > 0 ? tlParsed : 3000;
-    state.memoryLimit = Number.isFinite(mlParsed) && mlParsed > 0 ? mlParsed : 256;
-    $runAllBtn.classList.add('is-running');
-    render();
-
-    vscode.postMessage({
-      type: 'runAll',
-      testCases: toRun,
-      timeLimit: state.timeLimit,
-      memoryLimit: state.memoryLimit,
-    });
   });
 
-  // Add test case
-  $addTestBtn.addEventListener('click', () => {
-    const id = 'tc_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-    const tc = { id, input: '', expectedOutput: '' };
+  $('case-detail').addEventListener('input', event => {
+    const field = event.target.dataset.field;
+    if (!['input', 'expectedOutput'].includes(field) || busy()) { return; }
+    const tc = state.testCases.find(tc => tc.id === state.selectedId);
+    if (!tc) { return; }
+    tc[field] = event.target.value;
+    delete state.results[tc.id];
+    updateRow(tc.id); renderProgress(); renderFooter();
+    post({ type: 'updateTestCase', id: tc.id, field, value: event.target.value });
+  });
+  $('run-all-btn').addEventListener('click', () => startRun());
+  $('add-test-btn').addEventListener('click', () => {
+    if (busy() || !state.fileName || state.testCases.length >= state.maxTestCases) { return; }
+    const tc = { id: 'tc_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8), input: '', expectedOutput: '' };
     state.testCases.push(tc);
-    vscode.postMessage({ type: 'addTestCase', testCase: tc });
+    state.selectedId = tc.id;
+    state.editing = true;
+    post({ type: 'addTestCase', testCase: tc });
     render();
-
-    // Scroll to the new card and focus input
-    setTimeout(() => {
-      const card = selectCardById(id);
-      if (card) {
-        card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        const textarea = card.querySelector('.test-card__textarea[data-field="input"]');
-        if (textarea) { textarea.focus(); }
-      }
-    }, 50);
+    $('case-detail').scrollIntoView({ block: 'nearest' });
+    $('case-input')?.focus({ preventScroll: true });
   });
 
-  // Collapse / expand all
-  $collapseAllBtn.addEventListener('click', () => {
-    const cards = [...$testList.querySelectorAll('.test-card')];
-    if (cards.length === 0) { return; }
-    const allCollapsed = cards.every(c => c.classList.contains('test-card--collapsed'));
-    cards.forEach(c => {
-      c.classList.toggle('test-card--collapsed', !allCollapsed);
+  function bindLimit(id, key, min, max, fallback) {
+    $(id).addEventListener('change', () => {
+      const value = Number.parseInt($(id).value, 10);
+      state[key] = Math.max(min, Math.min(max, Number.isFinite(value) ? value : fallback));
+      $(id).value = state[key];
     });
-  });
+  }
+  bindLimit('time-limit-input', 'timeLimit', 500, 30000, 3000);
+  bindLimit('memory-limit-input', 'memoryLimit', 16, 4096, 256);
 
-  // Time limit
-  $timeLimitInput.addEventListener('change', () => {
-    const v = Number.parseInt($timeLimitInput.value, 10);
-    state.timeLimit = Number.isFinite(v) && v > 0 ? v : 3000;
-  });
-
-  // Memory limit
-  $memoryLimitInput.addEventListener('change', () => {
-    const v = Number.parseInt($memoryLimitInput.value, 10);
-    state.memoryLimit = Number.isFinite(v) && v > 0 ? v : 256;
-  });
-
-
-
-  /* ==========================
-     MESSAGE HANDLING
-     ========================== */
-
-  window.addEventListener('message', (event) => {
-    // VS Code extension-host messages carry a vscode-webview: origin.
-    // Reject anything that explicitly identifies itself as a different origin
-    // (the strict CSP already blocks external scripts and iframes, but this
-    // is the defence-in-depth origin check SonarLint S2819 asks for).
+  window.addEventListener('message', event => {
     if (event.origin && !event.origin.startsWith('vscode-webview:')) { return; }
     if (!event.data || typeof event.data.type !== 'string') { return; }
     const msg = event.data;
-
+    if (['testResult', 'runDone', 'error'].includes(msg.type) && msg.contextId !== state.contextId) { return; }
     switch (msg.type) {
       case 'init':
+      case 'fileChanged':
         state.testCases = msg.testCases || [];
         state.filePath = msg.filePath;
         state.fileName = msg.fileName;
-        state.langId = msg.langId;
         state.langName = msg.langName;
+        state.contextId = msg.contextId;
+        state.trusted = msg.trusted;
+        state.maxTestCases = msg.maxTestCases;
+        state.maxFieldLength = msg.maxFieldLength;
         if (typeof msg.timeLimit === 'number') { state.timeLimit = msg.timeLimit; }
         if (typeof msg.memoryLimit === 'number') { state.memoryLimit = msg.memoryLimit; }
-        state.results = {};
-        state.isRunning = false;
-        state.runningIds = new Set();
+        state.results = Object.create(null); state.isRunning = false; state.runningIds.clear();
+        state.selectedId = null; state.editing = false; state.lastRunAt = null; state.error = null;
         render();
         break;
-
-      case 'fileChanged':
-        state.filePath = msg.filePath;
-        state.fileName = msg.fileName;
-        state.langId = msg.langId;
-        state.langName = msg.langName;
-        state.testCases = msg.testCases || [];
-        state.results = {};
-        state.isRunning = false;
-        state.runningIds = new Set();
-        render();
-        break;
-
       case 'testResult':
+        if (!state.testCases.some(tc => tc.id === msg.testCaseId) || !VALID_VERDICTS.has(msg.result?.status)) { return; }
         state.results[msg.testCaseId] = msg.result;
-        updateTestCard(msg.testCaseId);
-        renderSummaryBar();
-        renderToolbar();
+        updateRow(msg.testCaseId);
+        if (state.selectedId === msg.testCaseId) { state.editing = false; renderDetail(); }
+        renderProgress(); renderFooter();
         break;
-
-      case 'runOneDone':
-        state.runningIds.delete(msg.id);
-        updateTestCard(msg.id);
-        renderHeader();
-        break;
-
-      case 'allDone':
+      case 'runDone': {
         state.isRunning = false;
-        $runAllBtn.classList.remove('is-running');
+        state.runningIds.clear();
+        if (!state.error) { state.lastRunAt = Date.now(); }
+        // Select the first failure by case order, regardless of worker completion order.
+        if (!msg.id && !state.selectedId) {
+          state.selectedId = state.testCases.find(tc => status(tc.id) && status(tc.id) !== 'AC')?.id || null;
+        }
         render();
         break;
-
-      case 'triggerRunAll':
-        $runAllBtn.click();
+      }
+      case 'triggerRunAll': startRun(); break;
+      case 'workspaceTrusted':
+        state.trusted = true;
+        renderHeader(); renderDetail();
         break;
-
       case 'error':
-        state.isRunning = false;
-        state.runningIds = new Set();
-        $runAllBtn.classList.remove('is-running');
-        render();
-        // Show inline error
-        $summaryBar.classList.remove('hidden');
-        $summaryBar.innerHTML = `<div class="summary-bar__stat summary-bar__stat--error">⚠ ${escapeHtml(msg.message)}</div>`;
+        state.error = msg.message;
         break;
     }
   });
 
-  /* ==========================
-     UTILITIES
-     ========================== */
-
-  function escapeHtml(str) {
-    if (!str) { return ''; }
-    return str
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replaceAll('"', '&quot;')
-      .replaceAll("'", '&#39;');
+  function escapeHtml(value) {
+    return String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
   }
-
-  /** Format a kilobyte memory value into a compact, readable string. */
   function formatMemory(kb) {
-    if (typeof kb !== 'number' || !Number.isFinite(kb) || kb <= 0) { return '0 KB'; }
-    if (kb >= 1024) {
-      const mb = kb / 1024;
-      return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`;
-    }
-    return `${Math.round(kb)} KB`;
+    return kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${Math.round(kb)} KB`;
   }
-
-
-  /* ---- Initial setup ---- */
-  setupDelegatedListeners();
+  function formatMs(ms) { return ms.toFixed(1).replace(/\.0$/, ''); }
+  function formatDuration(ms) { return ms >= 1000 ? `${(ms / 1000).toFixed(2).replace(/\.?0+$/, '')} s` : `${formatMs(ms)} ms`; }
+  setInterval(updateLastRun, 30000);
+  render();
   vscode.postMessage({ type: 'ready' });
 })();
